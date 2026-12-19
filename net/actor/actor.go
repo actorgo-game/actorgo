@@ -2,7 +2,6 @@ package cactor
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -23,10 +22,6 @@ import (
 - Actor可以创建多个定时器(Timer)进行定时业务的处理
 - 通过cluster集群组件、discovery发现服务组件，进行跨节点的actor通信
 */
-
-var (
-	_nilActor = &Actor{}
-)
 
 var (
 	InitState   State = 0
@@ -51,20 +46,27 @@ type (
 		timer    *actorTimer           // timer handle
 		child    *actorChild           // child actor
 		lastAt   int64                 // last process time (count of seconds)
-		initDone chan error            // reports OnInit and method registration completion
+		initDone chan struct{}         // closed after initialization for all creators
+		initErr  error
+
+		initCleanupDone chan struct{} // only the original creator waits for failed initialization cleanup
 	}
 )
 
 func (p *Actor) run() {
 	// CreateActor waits on initDone so all registered methods are visible before
 	// network components start accepting requests.
-	if err := p.initialize(); err != nil {
+	p.initErr = p.initialize()
+	if p.initErr != nil {
 		p.Exit()
+		// Messages may have arrived while OnInit was still registering methods.
+		for m := p.mail.Pop(); m != nil; m = p.mail.Pop() {
+			p.finishTyped(m, cfacade.ErrorResult(cproto.StatusCode_STATUS_UNAVAILABLE, "actor initialization failed"))
+		}
 		p.onStop()
-		p.initDone <- err
 		return
 	}
-	p.initDone <- nil
+	close(p.initDone)
 	defer p.onStop()
 
 	for {
@@ -124,9 +126,8 @@ func (p *Actor) processMail() {
 func (p *Actor) processTyped(message *cfacade.Message) {
 	// A top-level Actor is the routing boundary for all of its dynamic children.
 	if message.TargetPath().IsChild() && !p.path.IsChild() {
-		childActor, found := p.findChildActor(message)
-		if !found || !childActor.post(message) {
-			p.finishTyped(message, cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "actor child not found"))
+		if failure := p.postChild(message); failure != nil {
+			p.finishTyped(message, failure)
 		}
 		return
 	}
@@ -206,14 +207,14 @@ func (p *Actor) processTimer() {
 	p.timer.invokeFunc(timerID)
 }
 
-func (p *Actor) findChildActor(m *cfacade.Message) (*Actor, bool) {
+func (p *Actor) postChild(m *cfacade.Message) *cfacade.InvokeResult {
 	// 如果当前actor为子actor,则终止本次消息处理
 	if p.path.IsChild() {
-		clog.Warn("[findChildActor] Child actor cannot be created again。[target = %s->%s]",
+		clog.Warn("[postChild] Child actor cannot be created again。[target = %s->%s]",
 			m.Target,
 			m.MethodID,
 		)
-		return nil, false
+		return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "child actor not found")
 	}
 
 	// 寻找childActor
@@ -222,13 +223,11 @@ func (p *Actor) findChildActor(m *cfacade.Message) (*Actor, bool) {
 		childActor, found = p.handler.OnFindChild(m)
 	}
 
-	if found {
-		if cActor, ok := childActor.(*Actor); ok {
-			return cActor, true
-		}
+	child, ok := childActor.(*Actor)
+	if !found || !ok || child == nil {
+		return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "child actor not found")
 	}
-
-	return nil, false
+	return child.post(m)
 }
 
 // InvokeChild delivers a typed request to a child Actor mailbox and waits for
@@ -249,12 +248,11 @@ func (p *Actor) InvokeChild(ctx *cfacade.RequestContext, childID string, methodI
 	}
 	defer cancel()
 	message := typedMessage(invokeCtx, target, methodID, payload)
-	childActor, found := p.findChildActor(message)
 	resultCh := make(chan *cfacade.InvokeResult, 1)
 	message.ChanInvokeResult = resultCh
-	if !found || !childActor.post(message) {
+	if failure := p.postChild(message); failure != nil {
 		message.Recycle()
-		return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "child actor not found")
+		return failure
 	}
 
 	select {
@@ -281,10 +279,9 @@ func (p *Actor) NotifyChild(ctx *cfacade.RequestContext, childID string, methodI
 	}
 	message := typedMessage(notifyCtx, target, methodID, payload)
 	message.Cancel = cancel
-	childActor, found := p.findChildActor(message)
-	if !found || !childActor.post(message) {
+	if failure := p.postChild(message); failure != nil {
 		message.Recycle()
-		return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "child actor not found")
+		return failure
 	}
 	return cfacade.OKResult(nil)
 }
@@ -296,6 +293,7 @@ func (p *Actor) onInit() {
 }
 
 func (p *Actor) onStop() {
+	logError := func(errString string) { clog.Error(errString) }
 	cutils.Try(func() {
 		// Remove routes before removing the Actor, preventing new transports from
 		// resolving a target that is already shutting down.
@@ -303,7 +301,7 @@ func (p *Actor) onStop() {
 			p.system.app.Methods().UnregisterTarget(p.PathString())
 		}
 		if p.path.IsParent() {
-			p.system.removeActor(p.ActorID())
+			p.system.removeActor(p)
 			p.child.onStop()
 		} else {
 			if parent, found := p.system.GetActor(p.path.ActorID); found {
@@ -311,14 +309,20 @@ func (p *Actor) onStop() {
 				parent.child.childActors.CompareAndDelete(p.path.ChildID, p)
 			}
 		}
+	}, logError)
 
+	// OnStop may wait for another creator. Publish failure once the ID is free.
+	if p.initErr != nil {
+		p.initCleanupDone = make(chan struct{})
+		defer close(p.initCleanupDone)
+		close(p.initDone)
+	}
+	cutils.Try(func() {
 		defer p.mail.onStop()
 		defer p.event.onStop()
 		defer p.timer.onStop()
 		p.handler.OnStop()
-	}, func(errString string) {
-		clog.Error(errString)
-	})
+	}, logError)
 
 	p.system.wg.Done()
 }
@@ -412,14 +416,16 @@ func (p *Actor) Timer() ITimer {
 	return p.timer
 }
 
-func (p *Actor) post(m *cfacade.Message) bool {
+func (p *Actor) post(m *cfacade.Message) *cfacade.InvokeResult {
 	p.inboxMu.RLock()
 	defer p.inboxMu.RUnlock()
 	if p.State() == StopState {
-		return false
+		return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "actor not found")
 	}
-	p.mail.Push(m)
-	return true
+	if !p.mail.Push(m) {
+		return cfacade.ErrorResult(cproto.StatusCode_STATUS_RESOURCE_EXHAUSTED, "actor mailbox is full")
+	}
+	return nil
 }
 
 func (p *Actor) enqueueEvent(data cfacade.IEventData) {
@@ -435,12 +441,7 @@ func (p *Actor) PostEvent(data cfacade.IEventData) {
 	p.system.PostEvent(data)
 }
 
-func newActor(actorID, childID string, handler cfacade.IActorHandler, c *System) (*Actor, error) {
-	if strings.TrimSpace(actorID) == "" {
-		clog.Error("[newActor] actor id is nil.")
-		return _nilActor, ErrActorIDIsNil
-	}
-
+func newActor(actorID, childID string, handler cfacade.IActorHandler, c *System) *Actor {
 	thisActor := Actor{
 		path: &cfacade.ActorPath{
 			NodeID:  c.NodeID(),
@@ -451,11 +452,10 @@ func newActor(actorID, childID string, handler cfacade.IActorHandler, c *System)
 		close:    make(chan struct{}, 1),
 		handler:  handler,
 		lastAt:   ctime.Now().ToSecond(),
-		initDone: make(chan error, 1),
+		initDone: make(chan struct{}),
 	}
 
-	// Wire all Actor-owned subsystems before injecting the Actor into Base-style
-	// handlers, so OnInit observes a fully usable runtime object.
+	// Wire all Actor-owned subsystems before publishing the Actor.
 	child := newChild(&thisActor)
 	thisActor.child = &child
 	event := newEvent(&thisActor)
@@ -469,5 +469,5 @@ func newActor(actorID, childID string, handler cfacade.IActorHandler, c *System)
 		loader.load(&thisActor)
 	}
 
-	return &thisActor, nil
+	return &thisActor
 }

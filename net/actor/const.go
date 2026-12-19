@@ -7,6 +7,7 @@ import (
 var (
 	ErrForbiddenCreateChildActor = cerror.Errorf("Forbidden create child actor")
 	ErrActorIDIsNil              = cerror.Error("actorID is nil.")
+	ErrActorStopping             = cerror.Error("actor or system is stopping")
 )
 
 const (

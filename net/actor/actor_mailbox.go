@@ -112,9 +112,7 @@ func (m *mailbox) Pop() *cfacade.Message {
 	}
 	return message
 }
-func (m *mailbox) Push(message *cfacade.Message) {
-	if message != nil {
-		m.queue.Push(message)
-	}
+func (m *mailbox) Push(message *cfacade.Message) bool {
+	return message != nil && m.queue.tryPush(message, m.owner.system.mailboxSize)
 }
 func (m *mailbox) onStop() { clear(m.methodMap); m.queue.Destroy() }

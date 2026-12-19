@@ -235,6 +235,10 @@ if err := result.Decode(app.BodyCodecs(), ctx.Codec, response); err != nil {
 
 Actor 不允许同步 `Invoke` 自己，否则会形成 Mailbox 自死锁；单向自投递可根据业务设计谨慎使用 `Notify`。
 
+并发创建同一 ID 的 Actor 时，调用方共享一次初始化结果。请避免在 `OnInit` 中同步循环创建尚未初始化完成的 Actor。
+
+每个 Actor 的 Mailbox 默认最多排队 1024 条消息，不含正在处理的一条。可在节点设置中用正整数 `actor_mailbox_size` 调整。队列满时，本地请求和通知立即返回 `RESOURCE_EXHAUSTED`，HTTP 返回 429。远端单向通知没有处理回执。
+
 ## AGP 长连接
 
 注册 AGP 服务组件即可同时开放 TCP 与 WebSocket：

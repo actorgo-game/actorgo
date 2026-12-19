@@ -40,7 +40,26 @@ func (p *queue) Push(v any) {
 	if v == nil {
 		return
 	}
+	p.link(v)
+	p.notify(atomic.AddInt32(&p.count, 1))
+}
 
+// Reserve a slot before linking the node so concurrent producers cannot overfill the queue.
+func (p *queue) tryPush(v any, limit int32) bool {
+	for {
+		n := p.Count()
+		if n >= limit {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&p.count, n, n+1) {
+			p.link(v)
+			p.notify(n + 1)
+			return true
+		}
+	}
+}
+
+func (p *queue) link(v any) {
 	n := queueNodePool.Get().(*queueNode)
 	n.val = v
 	n.next = nil
@@ -49,8 +68,6 @@ func (p *queue) Push(v any) {
 
 	// release node to consumer
 	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&prev.next)), unsafe.Pointer(n))
-
-	p._setCount(1)
 }
 
 func (p *queue) Pop() any {
@@ -63,7 +80,7 @@ func (p *queue) Pop() any {
 		// recycle the consumed stub node (tail), not next
 		tail.next = nil
 		queueNodePool.Put(tail)
-		p._setCount(-1)
+		p.notify(atomic.AddInt32(&p.count, -1))
 		return v
 	}
 
@@ -80,8 +97,7 @@ func (p *queue) Count() int32 {
 	return atomic.LoadInt32(&p.count)
 }
 
-func (p *queue) _setCount(delta int32) {
-	count := atomic.AddInt32(&p.count, delta)
+func (p *queue) notify(count int32) {
 	if count > 0 {
 		select {
 		case p.C <- count:

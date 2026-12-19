@@ -83,8 +83,8 @@ type replacingParent struct {
 func (p *replacingParent) OnFindChild(msg *cfacade.Message) (cfacade.IActor, bool) {
 	p.old = &replacingChild{siblings: p.Child(), stopped: make(chan struct{})}
 	child, err := p.Child().Create(msg.TargetPath().ChildID, p.old)
-	if err != nil {
-		p.t.Fatal(err)
+	if child != nil || err != cactor.ErrActorStopping {
+		p.t.Fatalf("expected no child and ErrActorStopping, got %v, %v", child, err)
 	}
 	// Resume the first delivery only after the original child has stopped.
 	select {
@@ -93,7 +93,8 @@ func (p *replacingParent) OnFindChild(msg *cfacade.Message) (cfacade.IActor, boo
 		p.old.Exit()
 		p.t.Fatal("removed child did not exit")
 	}
-	return child, true
+	// Simulate an in-flight lookup that retained the old handle before removal.
+	return p.old.Actor, true
 }
 
 func TestRemoveChildPreservesReplacement(t *testing.T) {

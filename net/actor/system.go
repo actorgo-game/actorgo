@@ -19,9 +19,12 @@ type (
 	// It owns top-level Actors and provides the common local/remote routing path.
 	System struct {
 		app              cfacade.IApplication
-		actorMap         *sync.Map       // key:actorID, value:*actor
-		actorEventMap    *sync.Map       // event name -> per-instance *ActorPath -> optional uniqueID
+		actorMap         *sync.Map  // key:actorID, value:*actor
+		actorEventMap    *sync.Map  // event name -> per-instance *ActorPath -> optional uniqueID
+		createMu         sync.Mutex // serializes registration with shutdown
+		stopping         bool
 		wg               *sync.WaitGroup // wait group
+		mailboxSize      int32           // maximum queued messages per Actor
 		callTimeout      time.Duration   // call调用超时
 		messageSeq       atomic.Uint64   // 消息序列号
 		executionTimeout int64           // 消息执行超时(毫秒)
@@ -34,6 +37,7 @@ func NewSystem() *System {
 		actorMap:         &sync.Map{},
 		actorEventMap:    &sync.Map{},
 		wg:               &sync.WaitGroup{},
+		mailboxSize:      1024,
 		callTimeout:      3 * time.Second,
 		executionTimeout: 100,
 	}
@@ -44,6 +48,14 @@ func NewSystem() *System {
 // SetApp binds application routing, codecs, discovery, and cluster services.
 func (p *System) SetApp(app cfacade.IApplication) {
 	p.app = app
+	if app == nil {
+		return
+	}
+	if settings := app.Settings(); settings != nil {
+		if size := settings.GetInt32("actor_mailbox_size"); size > 0 {
+			p.mailboxSize = size
+		}
+	}
 }
 
 // NodeID returns the bound application node ID.
@@ -57,6 +69,10 @@ func (p *System) NodeID() string {
 
 // Stop asks every top-level Actor to exit and waits for all parent and child loops.
 func (p *System) Stop() {
+	p.createMu.Lock()
+	p.stopping = true
+	p.createMu.Unlock()
+
 	p.actorMap.Range(func(key, value any) bool {
 		actor, ok := value.(*Actor)
 		if ok {
@@ -119,35 +135,71 @@ func (p *System) getActorByPath(actorPath *cfacade.ActorPath) (*Actor, bool) {
 	return p.GetActor(actorPath.ActorID)
 }
 
-func (p *System) removeActor(actorID string) {
-	p.actorMap.Delete(actorID)
+func (p *System) removeActor(actor *Actor) {
+	// Finish any child registration before the parent drains its child map.
+	p.createMu.Lock()
+	p.actorMap.CompareAndDelete(actor.ActorID(), actor)
+	p.createMu.Unlock()
 }
 
 // CreateActor 创建Actor
 func (p *System) CreateActor(id string, handler cfacade.IActorHandler) (cfacade.IActor, error) {
+	return p.createActor(nil, id, handler)
+}
+
+func (p *System) createActor(parent *Actor, id string, handler cfacade.IActorHandler) (cfacade.IActor, error) {
 	if strings.TrimSpace(id) == "" {
 		return nil, ErrActorIDIsNil
 	}
 
-	if actor, found := p.GetIActor(id); found {
-		return actor, nil
+	actor, created := p.loadOrStartActor(parent, id, handler)
+	if actor == nil {
+		return nil, ErrActorStopping
+	}
+	// Wait outside createMu: OnInit may itself create another Actor.
+	<-actor.initDone
+	if actor.initErr != nil {
+		if created {
+			<-actor.initCleanupDone
+		}
+		return nil, actor.initErr
+	}
+	if actor.State() == StopState {
+		return nil, ErrActorStopping
+	}
+	if parent != nil {
+		// Remove detaches the child before Exit marks it stopped.
+		if current, _ := parent.child.GetActor(id); current != actor || parent.State() == StopState {
+			return nil, ErrActorStopping
+		}
+	}
+	return actor, nil
+}
+
+func (p *System) loadOrStartActor(parent *Actor, id string, handler cfacade.IActorHandler) (*Actor, bool) {
+	p.createMu.Lock()
+	defer p.createMu.Unlock()
+	if p.stopping || (parent != nil && parent.State() == StopState) {
+		return nil, false
 	}
 
-	thisActor, err := newActor(id, "", handler, p)
-	if err != nil {
-		return nil, err
+	actors, actorID, childID := p.actorMap, id, ""
+	if parent != nil {
+		actors, actorID, childID = parent.child.childActors, parent.ActorID(), id
+	}
+	if value, ok := actors.Load(id); ok {
+		actor := value.(*Actor)
+		if actor.State() == StopState {
+			return nil, false
+		}
+		return actor, false
 	}
 
-	p.actorMap.Store(id, thisActor) // add to map
+	actor := newActor(actorID, childID, handler, p)
 	p.wg.Add(1)
-	go thisActor.run() // new actor is running!
-	// Method registration happens in OnInit; do not expose the Actor until that
-	// initialization has completed successfully.
-	if err := <-thisActor.initDone; err != nil {
-		return nil, err
-	}
-
-	return thisActor, nil
+	actors.Store(id, actor)
+	go actor.run()
+	return actor, true
 }
 
 // Invoke calls the local top-level Actor registered for methodID.
@@ -202,9 +254,9 @@ func (p *System) InvokeTarget(ctx *cfacade.RequestContext, target string, method
 	message := typedMessage(invokeCtx, target, methodID, payload)
 	resultCh := make(chan *cfacade.InvokeResult, 1)
 	message.ChanInvokeResult = resultCh
-	if !p.post(message) {
+	if failure := p.post(message); failure != nil {
 		message.Recycle()
-		return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "actor not found")
+		return failure
 	}
 
 	select {
@@ -261,9 +313,9 @@ func (p *System) NotifyTarget(ctx *cfacade.RequestContext, target string, method
 	}
 	message := typedMessage(notifyCtx, target, methodID, payload)
 	message.Cancel = cancel
-	if !p.post(message) {
+	if failure := p.post(message); failure != nil {
 		message.Recycle()
-		return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "actor not found")
+		return failure
 	}
 	return cfacade.OKResult(nil)
 }
@@ -441,23 +493,21 @@ func cloneBytesMap(source map[string][]byte) map[string][]byte {
 }
 
 // post delivers a typed message to the target Actor mailbox.
-func (p *System) post(m *cfacade.Message) bool {
+func (p *System) post(m *cfacade.Message) *cfacade.InvokeResult {
 	if m == nil {
-		clog.Error("Message is nil.")
-		return false
+		return cfacade.ErrorResult(cproto.StatusCode_STATUS_INVALID_ARGUMENT, "message is required")
 	}
 
 	targetPath := m.TargetPath()
 	if targetPath == nil {
-		clog.Error("Message target is invalid. [target = %s]", m.Target)
-		return false
+		return cfacade.ErrorResult(cproto.StatusCode_STATUS_INVALID_ARGUMENT, "invalid actor target")
 	}
 	if targetActor, found := p.GetActor(targetPath.ActorID); found {
 		return targetActor.post(m)
 	}
 
 	clog.Warn("[Post] actor not found. [target = %s, methodID = %d]", m.Target, m.MethodID)
-	return false
+	return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "actor not found")
 }
 
 // PostEvent 提交事件

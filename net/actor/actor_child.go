@@ -1,9 +1,9 @@
 package cactor
 
 import (
-	cfacade "github.com/actorgo-game/actorgo/facade"
-	"strings"
 	"sync"
+
+	cfacade "github.com/actorgo-game/actorgo/facade"
 )
 
 // actorChild owns the runtime children of one top-level Actor.
@@ -27,7 +27,7 @@ func (p *actorChild) onStop() {
 		return true
 	})
 
-	p.thisActor = nil
+	p.childActors.Clear()
 }
 
 // Create starts a dynamic child and waits until its OnInit completes.
@@ -36,27 +36,7 @@ func (p *actorChild) Create(childID string, handler cfacade.IActorHandler) (cfac
 		return nil, ErrForbiddenCreateChildActor
 	}
 
-	if strings.TrimSpace(childID) == "" {
-		return nil, ErrActorIDIsNil
-	}
-
-	if thisActor, ok := p.Get(childID); ok {
-		return thisActor, nil
-	}
-
-	childActor, err := newActor(p.thisActor.ActorID(), childID, handler, p.thisActor.system)
-	if err != nil {
-		return nil, err
-	}
-
-	p.childActors.Store(childID, childActor)
-	p.thisActor.system.wg.Add(1)
-	go childActor.run()
-	if err := <-childActor.initDone; err != nil {
-		return nil, err
-	}
-
-	return childActor, nil
+	return p.thisActor.system.createActor(p.thisActor, childID, handler)
 }
 
 // Get returns a child by its ID.
