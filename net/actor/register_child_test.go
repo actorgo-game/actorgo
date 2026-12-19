@@ -56,6 +56,72 @@ func (c *childActor) echo(_ *cfacade.RequestContext, req *wrapperspb.StringValue
 	return wrapperspb.String("child:" + req.GetValue()), nil
 }
 
+type replacingChild struct {
+	cactor.Base
+	siblings    cfacade.IActorChild
+	replacement cfacade.IActor
+	stopped     chan struct{}
+}
+
+func (c *replacingChild) OnInit() {
+	// Replace ourselves before the old Actor can process its exit signal.
+	c.siblings.Remove(c.ActorID())
+	var err error
+	if c.replacement, err = c.siblings.Create(c.ActorID(), &cactor.Base{}); err != nil {
+		panic(err)
+	}
+}
+
+func (c *replacingChild) OnStop() { close(c.stopped) }
+
+type replacingParent struct {
+	cactor.Base
+	t   *testing.T
+	old *replacingChild
+}
+
+func (p *replacingParent) OnFindChild(msg *cfacade.Message) (cfacade.IActor, bool) {
+	p.old = &replacingChild{siblings: p.Child(), stopped: make(chan struct{})}
+	child, err := p.Child().Create(msg.TargetPath().ChildID, p.old)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	// Resume the first delivery only after the original child has stopped.
+	select {
+	case <-p.old.stopped:
+	case <-time.After(time.Second):
+		p.old.Exit()
+		p.t.Fatal("removed child did not exit")
+	}
+	return child, true
+}
+
+func TestRemoveChildPreservesReplacement(t *testing.T) {
+	system := cactor.NewSystem()
+	defer system.Stop()
+	parent := &replacingParent{t: t}
+	if _, err := system.CreateActor("parent", parent); err != nil {
+		t.Fatal(err)
+	}
+	ctx := cfacade.NewRequestContext(t.Context())
+	ctx.Codec = cfacade.CodecProtobuf
+	for _, id := range []string{"notify", "invoke"} {
+		send := parent.NotifyChild
+		if id == "invoke" {
+			send = parent.InvokeChild
+		}
+		result := send(ctx, id, sharedChildMethod, wrapperspb.String("first"))
+		old := parent.old
+		defer old.replacement.Exit()
+		if result == nil || result.Code != int32(cproto.StatusCode_STATUS_NOT_FOUND) {
+			t.Fatalf("%s should reject delivery to the removed child, got %v", id, result)
+		}
+		if current, ok := parent.Child().Get(id); !ok || current != old.replacement || current == old.Actor {
+			t.Fatalf("%s lost the replacement child", id)
+		}
+	}
+}
+
 func TestRegisterSharedByChildActors(t *testing.T) {
 	app := actorgo.NewAppNode(childShareTestNode{}, actorgo.Standalone)
 	component := app.ActorSystem().(*cactor.Component)

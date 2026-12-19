@@ -30,7 +30,7 @@ func newEvent(thisActor *Actor) actorEvent {
 // uniqueID match IEventData.UniqueID()
 func (p *actorEvent) Register(name string, fn IEventFunc, uniqueID ...int64) {
 	// add event to system actor
-	p.thisActor.system.addActorEvent(p.thisActor.PathString(), name, uniqueID...)
+	p.thisActor.system.addActorEvent(p.thisActor.path, name, uniqueID...)
 
 	// name bind func
 	p.funcMap[name] = append(p.funcMap[name], fn)
@@ -45,7 +45,7 @@ func (p *actorEvent) Registers(names []string, fn IEventFunc, uniqueID ...int64)
 // Unregister 注销事件
 // name 事件名
 func (p *actorEvent) Unregister(name string) {
-	p.thisActor.system.removeActorEvent(p.thisActor.PathString(), name)
+	p.thisActor.system.removeActorEvent(p.thisActor.path, name)
 	delete(p.funcMap, name)
 }
 
@@ -94,7 +94,7 @@ func (p *actorEvent) invokeFunc(data cfacade.IEventData) {
 
 func (p *actorEvent) onStop() {
 	// remove event names
-	p.thisActor.system.removeActorEvent(p.thisActor.PathString(), p.EventNames()...)
+	p.thisActor.system.removeActorEvent(p.thisActor.path, p.EventNames()...)
 
 	p.funcMap = nil
 	p.queue.Destroy()

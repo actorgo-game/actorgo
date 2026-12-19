@@ -7,6 +7,25 @@ import (
 	"time"
 )
 
+type testSchedule []time.Time
+
+func (s *testSchedule) Next(time.Time) time.Time {
+	next := (*s)[0]
+	*s = (*s)[1:]
+	return next
+}
+
+func TestScheduleStopsAtZero(t *testing.T) {
+	tw := NewTimeWheel(time.Millisecond, 20)
+	// The first firing is already due. A zero next time ends the schedule.
+	s := testSchedule{time.Unix(1, 0), {}}
+	calls := 0
+	tw.ScheduleFunc(NextID(), &s, func() { calls++ })
+	if calls != 1 {
+		t.Fatalf("expected one call, got %d", calls)
+	}
+}
+
 func TestAddFunc(t *testing.T) {
 	tw := NewTimeWheel(time.Millisecond, 20)
 	tw.Start()

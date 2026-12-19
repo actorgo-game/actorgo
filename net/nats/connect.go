@@ -253,6 +253,10 @@ func (p *options) natsOptions() []nats.Option {
 	}))
 
 	opts = append(opts, nats.ErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
+		if sub == nil {
+			clog.Warn("NATS connection error. [connected = %v, err = %v]", nc.IsConnected(), err)
+			return
+		}
 		clog.Warn("IsConnect = %v. %s on connection for subscription on %q",
 			nc.IsConnected(),
 			err.Error(),

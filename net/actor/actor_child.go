@@ -73,9 +73,11 @@ func (p *actorChild) GetActor(childID string) (*Actor, bool) {
 	return nil, false
 }
 
-// Remove forgets a child after its shutdown path has completed.
+// Remove detaches the child immediately and requests an orderly exit.
 func (p *actorChild) Remove(childID string) {
-	p.childActors.Delete(childID)
+	if child, ok := p.childActors.LoadAndDelete(childID); ok {
+		child.(*Actor).Exit()
+	}
 }
 
 // Each visits the currently registered children.

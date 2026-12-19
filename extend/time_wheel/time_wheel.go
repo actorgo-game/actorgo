@@ -225,7 +225,7 @@ func (tw *TimeWheel) ScheduleFunc(id uint64, s Scheduler, f func(), async ...boo
 	t.task = func() {
 		// Schedule the task to execute at the next time if possible.
 		nextExpiration := s.Next(MSToTime(t.expiration))
-		if !expiration.IsZero() {
+		if !nextExpiration.IsZero() {
 			t.expiration = TimeToMS(nextExpiration)
 			tw.addOrRun(t)
 		}

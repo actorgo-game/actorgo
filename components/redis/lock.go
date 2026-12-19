@@ -59,10 +59,9 @@ type (
 		retryInterval time.Duration
 		autoRenew     bool
 
-		mu       sync.Mutex
-		token    string        // 当前持有者标识，未持锁时为空
-		stopCh   chan struct{} // 关闭以停止看门狗
-		watching bool
+		mu     sync.Mutex
+		token  string        // 当前持有者标识，未持锁时为空
+		stopCh chan struct{} // 关闭以停止看门狗
 	}
 
 	// Option 配置分布式锁的可选项
@@ -238,15 +237,10 @@ func (l *Lock) renew(ctx context.Context) error {
 
 // startWatchdog 启动看门狗 goroutine，定时续期。调用方需持有 l.mu。
 func (l *Lock) startWatchdog(ctx context.Context) {
-	if l.watching {
-		return
-	}
+	l.stopWatchdog()
+	stopCh := make(chan struct{})
+	l.stopCh = stopCh
 
-	l.watching = true
-	l.stopCh = make(chan struct{})
-
-	stopCh := l.stopCh
-	token := l.token
 	// 在 ttl 的 1/3 处续期，留出足够的容错窗口
 	interval := l.ttl / 3
 	if interval <= 0 {
@@ -254,6 +248,14 @@ func (l *Lock) startWatchdog(ctx context.Context) {
 	}
 
 	go func() {
+		defer func() {
+			l.mu.Lock()
+			// 旧看门狗退出时，不能清除新锁的看门狗。
+			if l.stopCh == stopCh {
+				l.stopCh = nil
+			}
+			l.mu.Unlock()
+		}()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
@@ -266,7 +268,7 @@ func (l *Lock) startWatchdog(ctx context.Context) {
 			case <-ticker.C:
 				l.mu.Lock()
 				// 锁已被释放或已易主，停止续期
-				if l.token != token {
+				if l.stopCh != stopCh {
 					l.mu.Unlock()
 					return
 				}
@@ -285,9 +287,9 @@ func (l *Lock) startWatchdog(ctx context.Context) {
 
 // stopWatchdog 停止看门狗。调用方需持有 l.mu。
 func (l *Lock) stopWatchdog() {
-	if l.watching {
+	if l.stopCh != nil {
 		close(l.stopCh)
-		l.watching = false
+		l.stopCh = nil
 	}
 }
 

@@ -20,7 +20,7 @@ type (
 	System struct {
 		app              cfacade.IApplication
 		actorMap         *sync.Map       // key:actorID, value:*actor
-		actorEventMap    *sync.Map       // map[string]map[string]int64 => key:eventName, value:map[actorPath]uniqueID
+		actorEventMap    *sync.Map       // event name -> per-instance *ActorPath -> optional uniqueID
 		wg               *sync.WaitGroup // wait group
 		callTimeout      time.Duration   // call调用超时
 		messageSeq       atomic.Uint64   // 消息序列号
@@ -108,6 +108,10 @@ func (p *System) GetActorWithPath(path string) (*Actor, bool) {
 		return nil, false
 	}
 
+	return p.getActorByPath(actorPath)
+}
+
+func (p *System) getActorByPath(actorPath *cfacade.ActorPath) (*Actor, bool) {
 	if actorPath.IsChild() {
 		return p.GetChildActor(actorPath.ActorID, actorPath.ChildID)
 	}
@@ -449,12 +453,7 @@ func (p *System) post(m *cfacade.Message) bool {
 		return false
 	}
 	if targetActor, found := p.GetActor(targetPath.ActorID); found {
-		state := targetActor.State()
-		if state == InitState || state == WorkerState {
-			targetActor.post(m)
-			return true
-		}
-		return false
+		return targetActor.post(m)
 	}
 
 	clog.Warn("[Post] actor not found. [target = %s, methodID = %d]", m.Target, m.MethodID)
@@ -478,25 +477,21 @@ func (p *System) PostEvent(data cfacade.IEventData) {
 		return
 	}
 
-	// map[string]int64
 	actorIDSMap, ok := valueMap.(*sync.Map)
 	if !ok {
 		return
 	}
 
 	actorIDSMap.Range(func(key, value any) bool {
-		path := key.(string)
-		targetActor, found := p.GetActorWithPath(path)
-		if !found {
+		path := key.(*cfacade.ActorPath)
+		targetActor, found := p.getActorByPath(path)
+		if !found || targetActor.path != path {
 			return true
 		}
 
 		// no set unique
 		if value == nil {
-			if targetActor.State() == WorkerState {
-				targetActor.event.Push(data)
-			}
-
+			targetActor.enqueueEvent(data)
 			return true
 		}
 
@@ -507,11 +502,7 @@ func (p *System) PostEvent(data cfacade.IEventData) {
 		}
 
 		if uniqueID == data.UniqueID() {
-			if targetActor.State() == WorkerState {
-				targetActor.event.Push(data)
-			}
-
-			return true
+			targetActor.enqueueEvent(data)
 		}
 
 		return true
@@ -530,8 +521,8 @@ func (p *System) SetExecutionTimeout(t int64) {
 	}
 }
 
-func (p *System) addActorEvent(actorPath string, eventName string, uniqueID ...int64) {
-	// map[string]map[string]int64 => key:eventName, value:map[actorPath]uniqueID
+func (p *System) addActorEvent(actorPath *cfacade.ActorPath, eventName string, uniqueID ...int64) {
+	// Each instance owns its path pointer, even when a child ID is reused.
 	value, _ := p.actorEventMap.LoadOrStore(eventName, &sync.Map{})
 	eventMap := value.(*sync.Map)
 
@@ -542,7 +533,7 @@ func (p *System) addActorEvent(actorPath string, eventName string, uniqueID ...i
 	}
 }
 
-func (p *System) removeActorEvent(actorPath string, eventNames ...string) {
+func (p *System) removeActorEvent(actorPath *cfacade.ActorPath, eventNames ...string) {
 	for _, eventName := range eventNames {
 		value, found := p.actorEventMap.Load(eventName)
 		if !found {

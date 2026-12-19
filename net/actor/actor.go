@@ -3,6 +3,7 @@ package cactor
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	ctime "github.com/actorgo-game/actorgo/extend/time"
@@ -42,6 +43,7 @@ type (
 		system   *System               // actor system
 		path     *cfacade.ActorPath    // actor path
 		state    atomic.Int32          // actor state
+		inboxMu  sync.RWMutex          // guards delivery against shutdown
 		close    chan struct{}         // close flag
 		handler  cfacade.IActorHandler // actor handler
 		mail     *mailbox              // unified method mailbox
@@ -57,6 +59,7 @@ func (p *Actor) run() {
 	// CreateActor waits on initDone so all registered methods are visible before
 	// network components start accepting requests.
 	if err := p.initialize(); err != nil {
+		p.Exit()
 		p.onStop()
 		p.initDone <- err
 		return
@@ -99,7 +102,7 @@ func (p *Actor) loop() bool {
 	case <-p.timer.C:
 		p.processTimer()
 	case <-p.close:
-		p.state.Store(int32(StopState))
+		// Exit has stopped new deliveries. Wake up to check the queues.
 	}
 
 	return false
@@ -122,11 +125,9 @@ func (p *Actor) processTyped(message *cfacade.Message) {
 	// A top-level Actor is the routing boundary for all of its dynamic children.
 	if message.TargetPath().IsChild() && !p.path.IsChild() {
 		childActor, found := p.findChildActor(message)
-		if !found {
+		if !found || !childActor.post(message) {
 			p.finishTyped(message, cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "actor child not found"))
-			return
 		}
-		childActor.post(message)
 		return
 	}
 	p.invokeTyped(message)
@@ -249,13 +250,12 @@ func (p *Actor) InvokeChild(ctx *cfacade.RequestContext, childID string, methodI
 	defer cancel()
 	message := typedMessage(invokeCtx, target, methodID, payload)
 	childActor, found := p.findChildActor(message)
-	if !found {
+	resultCh := make(chan *cfacade.InvokeResult, 1)
+	message.ChanInvokeResult = resultCh
+	if !found || !childActor.post(message) {
 		message.Recycle()
 		return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "child actor not found")
 	}
-	resultCh := make(chan *cfacade.InvokeResult, 1)
-	message.ChanInvokeResult = resultCh
-	childActor.post(message)
 
 	select {
 	case result := <-resultCh:
@@ -282,17 +282,17 @@ func (p *Actor) NotifyChild(ctx *cfacade.RequestContext, childID string, methodI
 	message := typedMessage(notifyCtx, target, methodID, payload)
 	message.Cancel = cancel
 	childActor, found := p.findChildActor(message)
-	if !found {
+	if !found || !childActor.post(message) {
 		message.Recycle()
 		return cfacade.ErrorResult(cproto.StatusCode_STATUS_NOT_FOUND, "child actor not found")
 	}
-	childActor.post(message)
 	return cfacade.OKResult(nil)
 }
 
 func (p *Actor) onInit() {
 	p.handler.OnInit()
-	p.state.Store(int32(WorkerState))
+	// OnInit may have requested an exit.
+	p.state.CompareAndSwap(int32(InitState), int32(WorkerState))
 }
 
 func (p *Actor) onStop() {
@@ -307,14 +307,15 @@ func (p *Actor) onStop() {
 			p.child.onStop()
 		} else {
 			if parent, found := p.system.GetActor(p.path.ActorID); found {
-				parent.child.Remove(p.path.ChildID)
+				// The ID may already belong to a replacement child.
+				parent.child.childActors.CompareAndDelete(p.path.ChildID, p)
 			}
 		}
 
+		defer p.mail.onStop()
+		defer p.event.onStop()
+		defer p.timer.onStop()
 		p.handler.OnStop()
-		p.timer.onStop()
-		p.event.onStop()
-		p.mail.onStop()
 	}, func(errString string) {
 		clog.Error(errString)
 	})
@@ -371,6 +372,11 @@ func (p *Actor) Notify(ctx *cfacade.RequestContext, methodID uint32, payload any
 
 // Exit requests an orderly stop after already queued mailbox and event work drains.
 func (p *Actor) Exit() {
+	// Finish in-flight pushes before the loop can observe empty queues and exit.
+	p.inboxMu.Lock()
+	p.state.Store(int32(StopState))
+	p.inboxMu.Unlock()
+
 	select {
 	case p.close <- struct{}{}:
 	default:
@@ -406,8 +412,22 @@ func (p *Actor) Timer() ITimer {
 	return p.timer
 }
 
-func (p *Actor) post(m *cfacade.Message) {
+func (p *Actor) post(m *cfacade.Message) bool {
+	p.inboxMu.RLock()
+	defer p.inboxMu.RUnlock()
+	if p.State() == StopState {
+		return false
+	}
 	p.mail.Push(m)
+	return true
+}
+
+func (p *Actor) enqueueEvent(data cfacade.IEventData) {
+	p.inboxMu.RLock()
+	defer p.inboxMu.RUnlock()
+	if p.State() == WorkerState {
+		p.event.Push(data)
+	}
 }
 
 // PostEvent publishes event data through the owning Actor system.
