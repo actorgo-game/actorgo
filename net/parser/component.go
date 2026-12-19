@@ -154,9 +154,13 @@ func (c *Component) NotifyUID(uid int64, methodID uint32, payload any) error {
 // Broadcast pushes a notification to every active connection and joins errors.
 func (c *Component) Broadcast(methodID uint32, payload any) error {
 	var failures []error
+	// All connections use the same codecs and limits. Encode on the first ready connection.
+	frame := &writeOptions{}
 	c.connections.Range(func(connection *Connection) bool {
-		if err := connection.Notify(methodID, payload); err != nil {
+		if err := connection.notify(methodID, payload, frame); err != nil {
 			failures = append(failures, fmt.Errorf("connection %s: %w", connection.ID(), err))
+			// Only connection-local errors can succeed on another recipient.
+			return err == errConnectionNotReady || err == errWriteQueueFull
 		}
 		return true
 	})

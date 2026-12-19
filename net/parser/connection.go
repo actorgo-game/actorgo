@@ -2,6 +2,7 @@ package parser
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -20,11 +21,15 @@ import (
 // ConnectionState is the lifecycle state of one AGP client connection.
 type ConnectionState int32
 
-// outboundPacket optionally carries an acknowledgement channel for control
-// packets that must reach the socket before a lifecycle transition completes.
+// Keep each queue slot at two pointers. Ordinary sends need no writeOptions.
 type outboundPacket struct {
-	packet *cproto.Packet
-	result chan error
+	packet  *cproto.Packet
+	options *writeOptions
+}
+
+type writeOptions struct {
+	encoded []byte     // Immutable frame shared by all recipients of a broadcast.
+	result  chan error // Write acknowledgement for control packets.
 }
 
 const (
@@ -320,10 +325,22 @@ func (c *Connection) release(requestID uint32) {
 	c.inflightMu.Unlock()
 }
 
+var (
+	errConnectionNotReady = errors.New("actorgo agp: connection is not ready")
+	errWriteQueueFull     = errors.New("actorgo agp: connection write queue is full")
+)
+
 // Notify pushes an application notification using the configured default codec.
 func (c *Connection) Notify(methodID uint32, payload any) error {
+	return c.notify(methodID, payload, nil)
+}
+
+func (c *Connection) notify(methodID uint32, payload any, broadcast *writeOptions) error {
 	if c.State() != ConnectionReady {
-		return fmt.Errorf("actorgo agp: connection is not ready")
+		return errConnectionNotReady
+	}
+	if broadcast != nil && broadcast.encoded != nil {
+		return c.enqueueNotify(outboundPacket{options: broadcast})
 	}
 	if methodID <= cproto.SystemMethodKick {
 		return fmt.Errorf("actorgo agp: notify method %d is reserved", methodID)
@@ -334,8 +351,19 @@ func (c *Connection) Notify(methodID uint32, payload any) error {
 		return err
 	}
 	packet := &cproto.Packet{Kind: &cproto.Packet_Notify{Notify: &cproto.Notify{MethodId: methodID, Body: body}}, Codec: codec}
-	if !c.send(packet) {
-		return fmt.Errorf("actorgo agp: connection write queue is full")
+	if broadcast == nil {
+		return c.enqueueNotify(outboundPacket{packet: packet})
+	}
+	broadcast.encoded, err = c.codec.Encode(packet)
+	if err != nil {
+		return err
+	}
+	return c.enqueueNotify(outboundPacket{options: broadcast})
+}
+
+func (c *Connection) enqueueNotify(out outboundPacket) error {
+	if !c.enqueue(out) {
+		return errWriteQueueFull
 	}
 	return nil
 }
@@ -346,7 +374,7 @@ func (c *Connection) send(packet *cproto.Packet) bool {
 
 func (c *Connection) sendSync(packet *cproto.Packet) error {
 	result := make(chan error, 1)
-	if !c.enqueue(outboundPacket{packet: packet, result: result}) {
+	if !c.enqueue(outboundPacket{packet: packet, options: &writeOptions{result: result}}) {
 		return fmt.Errorf("actorgo agp: connection write queue is full")
 	}
 	timer := time.NewTimer(c.options.WriteTimeout)
@@ -384,15 +412,21 @@ func (c *Connection) writeLoop() {
 		case <-c.done:
 			return
 		case outbound := <-c.writeCh:
-			data, err := c.codec.Encode(outbound.packet)
+			var data []byte
+			var err error
+			if outbound.packet != nil {
+				data, err = c.codec.Encode(outbound.packet)
+			} else {
+				data = outbound.options.encoded
+			}
 			if err == nil {
 				if c.options.WriteTimeout > 0 {
 					_ = c.conn.SetWriteDeadline(time.Now().Add(c.options.WriteTimeout))
 				}
 				err = c.conn.WritePacketBytes(data)
 			}
-			if outbound.result != nil {
-				outbound.result <- err
+			if opt := outbound.options; opt != nil && opt.result != nil {
+				opt.result <- err
 			}
 			if err != nil {
 				clog.Warn("agp packet write failed. [connectionID = %s, err = %v]", c.id, err)
